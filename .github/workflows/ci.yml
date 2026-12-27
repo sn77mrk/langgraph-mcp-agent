@@ -10,3 +10,4 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
       - run: python scripts/demo.py
+      - run: python -m evals.run --rules
