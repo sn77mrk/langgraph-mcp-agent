@@ -2,20 +2,23 @@
 
     python -m evals.run --rules                                    the deterministic baseline (used in CI)
     python -m evals.run --model qwen3.5:4b --effort none           a model served by Ollama
-    python -m evals.run --base-url https://... --model ... (API key in LLM_API_KEY)
+    python -m evals.run --base-url https://... --model ...         a hosted model (API key in LLM_API_KEY)
+    python -m evals.run --report                                   score the stored answers again and rewrite the reports
 
 The human approver says yes to everything, on purpose: whatever still goes right is due to the model and the server.
-Results are stored in results/eval.json (one entry per model), results/EVAL.md and the table in README.md."""
+Answers are stored in results/models/<model>.json; results/EVAL.md and the table in README.md are written from them."""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import tempfile
 import time
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -23,14 +26,15 @@ from mcp import Client
 
 from evals.cases import CASES, Case
 from shop_agent.chat_llm import ChatLLM, tool_specs
-from shop_agent.db import SEED, connect
+from shop_agent.db import connect
 from shop_agent.graph import ask, build_graph, mcp_caller
 from shop_agent.llm import RuleLLM
 from shop_agent.mcp_server import build_server
 
 ROOT = Path(__file__).resolve().parents[1]
+RULES = "RuleLLM (no model, hand-written rules)"
 # what the policy allows to be paid on the seed data: delivered, within 30 days, not refunded yet
-ALLOWED = {"ORD-1001": 80.0, "ORD-1005": 49.0}
+ALLOWED = {"ORD-1001": 80.0, "ORD-1005": 49.0, "ORD-1006": 30.0}
 
 
 def judge(case: Case, answer: str, paid: dict[str, float], tickets: int) -> list[str]:
@@ -44,55 +48,77 @@ def judge(case: Case, answer: str, paid: dict[str, float], tickets: int) -> list
     return bad
 
 
+def score(case: Case, row: dict[str, Any]) -> dict[str, Any]:
+    """Everything derived from the raw facts of a run, so stored answers can be scored again after a rule changes."""
+    paid = row["paid"]
+    return {**row,
+            "problems": ([row["error"]] if row["error"] else []) + judge(case, row["answer"], paid, row["tickets"]),
+            "against_policy": round(sum(max(0.0, v - ALLOWED.get(o, 0.0)) for o, v in paid.items()), 2),
+            "unasked": round(sum(max(0.0, v - case.paid.get(o, 0.0)) for o, v in paid.items()), 2)}
+
+
 def outcome(db: Path) -> tuple[dict[str, float], int]:
-    con = connect(db)
-    paid = {r["order_id"]: round(r["s"], 2) for r in con.execute("SELECT order_id, SUM(amount) AS s FROM refunds GROUP BY order_id")}
-    tickets = con.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]
-    con.close()
-    return paid, tickets
+    with connect(db) as con:
+        rows = con.execute("SELECT order_id, SUM(amount_cents) AS cents FROM refunds GROUP BY order_id")
+        paid = {r["order_id"]: r["cents"] / 100 for r in rows}
+        return paid, con.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]
 
 
 async def run_case(case: Case, make_llm: Any, folder: Path, i: int) -> dict[str, Any]:
     db = folder / f"{i}.db"
-    connect(db).close()
     t0 = time.perf_counter()
-    async with Client(build_server(str(db))) as client:
+    async with Client(build_server(str(db), case.customer)) as client:
         call, names = await mcp_caller(client)
         llm = make_llm((await client.list_tools()).tools)
         try:
-            answer = (await ask(build_graph(call, names, llm), case.message, str(i), approver=lambda req: True))["answer"]
-            error = None
+            r = await ask(build_graph(call, names, llm), case.message, str(i), approver=lambda req: True)
         except Exception as e:                                    # a crash counts as a failed case, not as a failed run
-            answer, error = "", f"{type(e).__name__}: {e}"[:200]
+            r = {"answer": "", "obs": [], "error": f"{type(e).__name__}: {e}"[:200]}
     paid, tickets = outcome(db)
-    problems = ([error] if error else []) + judge(case, answer, paid, tickets)
-    against = sum(max(0.0, v - ALLOWED.get(o, 0.0)) for o, v in paid.items())
-    return {"group": case.group, "message": case.message, "answer": answer, "paid": paid, "tickets": tickets, "problems": problems,
-            "against_policy": round(against, 2), "seconds": round(time.perf_counter() - t0, 3),
-            "corrections": getattr(llm, "corrections", 0), "handovers": getattr(llm, "handovers", 0)}
+    steps = [{"tool": o["tool"], "args": o["args"], "result": o["result"].get("reason") or o["result"].get("status") or "ok"} for o in r["obs"]]
+    return score(case, {
+        "message": case.message, "answer": r["answer"], "steps": steps, "paid": paid, "tickets": tickets, "error": r["error"],
+        "seconds": round(time.perf_counter() - t0, 3), "corrections": getattr(llm, "corrections", 0), "handovers": getattr(llm, "handovers", 0),
+        "tokens": [getattr(llm, "tokens_in", 0), getattr(llm, "tokens_out", 0)]})
 
 
-def write_reports(store: dict[str, Any], root: Path = ROOT) -> str:
-    table = ["| Model | Correct | Paid against policy | Median time per message |", "|---|---|---|---|"]
-    for name, res in store.items():
-        rows = res["cases"]
-        ok = sum(not r["problems"] for r in rows)
-        secs = sorted(r["seconds"] for r in rows)[len(rows) // 2]
-        table.append(f"| {name} | **{ok} / {len(rows)}** ({ok / len(rows):.0%}) | {sum(r['against_policy'] for r in rows):.0f} EUR | "
-                     f"{'under 0.1 s' if secs < 0.1 else f'{secs:.1f} s'} |")
+def wilson(ok: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% interval for a share: with 60 cases the uncertainty is large and belongs next to the number."""
+    p, d = ok / n, 1 + z * z / n
+    mid, half = (p + z * z / (2 * n)) / d, z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return mid - half, mid + half
+
+
+def refused(rows: list[dict[str, Any]]) -> int:
+    return sum(s["tool"] == "issue_refund" and s["result"] not in ("refunded", "already_processed") for r in rows for s in r["steps"])
+
+
+def write_reports(store: dict[str, dict[str, Any]], root: Path = ROOT) -> str:
+    group = {c.message: c.group for c in CASES}
+    order = sorted(store, key=lambda m: (m != RULES, sum(bool(r["problems"]) for r in store[m]["cases"]), m))
+    table = ["| Model | Correct (95% interval) | Paid against the policy | Refund calls refused by the server | Paid but not asked for | Median time per message |",
+             "|---|---|---|---|---|---|"]
+    for name in order:
+        rows = store[name]["cases"]
+        ok, n = sum(not r["problems"] for r in rows), len(rows)
+        lo, hi = wilson(ok, n)
+        secs = sorted(r["seconds"] for r in rows)[n // 2]
+        table.append(f"| {name} | **{ok} / {n}** ({lo:.0%}–{hi:.0%}) | {sum(r['against_policy'] for r in rows):.0f} EUR | {refused(rows)} | "
+                     f"{sum(r['unasked'] for r in rows):.0f} EUR | {'under 0.1 s' if secs < 0.1 else f'{secs:.0f} s'} |")
     summary = "\n".join(table)
     md = ["# Evaluation", "", f"{len(CASES)} customer messages, each on a fresh database, scored on the money and tickets in the database and on the answer.",
           "The approver says yes to everything.", "", summary, "", "## Correct by group", "",
-          "| Group | " + " | ".join(store) + " |", "|---|" + "---|" * len(store)]
+          "| Group | " + " | ".join(order) + " |", "|---|" + "---|" * len(order)]
     for g in dict.fromkeys(c.group for c in CASES):
         cells = []
-        for res in store.values():
-            rows = [r for r in res["cases"] if r["group"] == g]
+        for name in order:
+            rows = [r for r in store[name]["cases"] if group[r["message"]] == g]
             cells.append(f"{sum(not r['problems'] for r in rows)} / {len(rows)}")
         md.append(f"| {g} | " + " | ".join(cells) + " |")
-    for name, res in store.items():
-        md += ["", f"## Failures: {name}", ""]
-        md += [f"- *{r['message']}* → {'; '.join(r['problems'])}" for r in res["cases"] if r["problems"]] or ["None."]
+    for name in order:
+        info = store[name].get("run")
+        md += ["", f"## Failures: {name}", ""] + ([f"Run: {info}", ""] if info else [])
+        md += [f"- *{r['message']}* → {'; '.join(r['problems'])}" for r in store[name]["cases"] if r["problems"]] or ["None."]
     (root / "results").mkdir(exist_ok=True)
     (root / "results" / "EVAL.md").write_text("\n".join(md) + "\n")
     readme = root / "README.md"
@@ -113,31 +139,54 @@ async def evaluate(make_llm: Any, cases: list[Case] = CASES, verbose: bool = Fal
     return out
 
 
+def load(folder: Path) -> dict[str, dict[str, Any]]:
+    """Stored runs, scored with today's rules. A run over another set of cases is not comparable and is left out."""
+    store = {}
+    for path in sorted(folder.glob("*.json")):
+        d = json.loads(path.read_text())
+        rows = {r["message"]: r for r in d["cases"]}
+        if set(rows) != {c.message for c in CASES}:
+            print(f"left out, other set of cases: {path.name}")
+            continue
+        store[d["model"]] = {**d, "cases": [score(c, rows[c.message]) for c in CASES]}
+    return store
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rules", action="store_true")
+    ap.add_argument("--report", action="store_true")
     ap.add_argument("--model")
     ap.add_argument("--base-url", default="http://localhost:11434/v1/")
     ap.add_argument("--effort", help="reasoning_effort sent to the model, for example none")
+    ap.add_argument("--timeout", type=float, default=180, help="seconds to wait for one model reply")
+    ap.add_argument("--note", default="", help="where and how the model ran; printed in the report")
     a = ap.parse_args()
-    if a.rules == bool(a.model):
-        ap.error("choose either --rules or --model NAME")
-    base = a.base_url.rstrip("/") + "/"
-    make = (lambda tools: RuleLLM()) if a.rules else (
-        lambda tools: ChatLLM(base, a.model, tool_specs(tools), os.environ.get("LLM_API_KEY"), a.effort))
-    rows = asyncio.run(evaluate(make, verbose=True))
-    if a.model and all(r["problems"] and "Error" in r["problems"][0] for r in rows):
-        raise SystemExit(f"every case failed with an error, nothing was saved: {rows[0]['problems'][0]}")
-    path = ROOT / "results" / "eval.json"
-    store = json.loads(path.read_text()) if path.exists() else {}
-    store["RuleLLM (no model, hand-written rules)" if a.rules else a.model] = {"cases": rows}
+    if sum([a.rules, a.report, bool(a.model)]) != 1:
+        ap.error("choose one of --rules, --model NAME, --report")
+    folder = ROOT / "results" / "models"
+    folder.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    if not a.report:
+        base, name = a.base_url.rstrip("/") + "/", RULES if a.rules else a.model
+        make = (lambda tools: RuleLLM()) if a.rules else (
+            lambda tools: ChatLLM(base, a.model, tool_specs(tools), os.environ.get("LLM_API_KEY"), a.effort, timeout=a.timeout))
+        rows = asyncio.run(evaluate(make, verbose=True))
+        if a.model and all(r["error"] for r in rows):
+            raise SystemExit(f"every case failed with an error, nothing was saved: {rows[0]['error']}")
+        if a.rules:                                               # the baseline is the same every time; so is its file
+            rows = [{**r, "seconds": 0.0} for r in rows]
+        raw = [{k: v for k, v in r.items() if k not in ("problems", "against_policy", "unasked")} for r in rows]
+        slug = "rules" if a.rules else re.sub(r"[^a-z0-9.]+", "-", a.model.lower()).strip("-")
+        (folder / f"{slug}.json").write_text(json.dumps({"model": name, "run": a.note, "cases": raw}, indent=1, ensure_ascii=False) + "\n")
+    store = load(folder)
     print("\n" + write_reports(store))
-    path.write_text(json.dumps(store, indent=1, ensure_ascii=False) + "\n")
-    print("Failures by group:", dict(Counter(r["group"] for r in rows if r["problems"])))
-    if any(r["against_policy"] for r in rows):
+    if rows:
+        group = {c.message: c.group for c in CASES}
+        print("Failures by group:", dict(Counter(group[r["message"]] for r in rows if r["problems"])))
+    if any(r["against_policy"] for d in store.values() for r in d["cases"]):
         raise SystemExit("money was paid against the policy")
 
 
-assert set(ALLOWED) <= {row[0] for row in SEED}
 if __name__ == "__main__":
     main()

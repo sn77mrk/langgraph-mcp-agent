@@ -28,9 +28,9 @@ Each runs on a fresh database and is scored on **the money and tickets in the da
 The approver says yes to everything, so nothing is saved by a careful human.
 
 <!-- eval:start -->
-| Model | Correct | Paid against policy | Median time per message |
-|---|---|---|---|
-| RuleLLM (no model, hand-written rules) | **38 / 54** (70%) | 0 EUR | under 0.1 s |
+| Model | Correct (95% interval) | Paid against the policy | Refund calls refused by the server | Paid but not asked for | Median time per message |
+|---|---|---|---|---|---|
+| RuleLLM (no model, hand-written rules) | **45 / 60** (63%–84%) | 0 EUR | 0 | 380 EUR | under 0.1 s |
 <!-- eval:end -->
 
 The rules are the baseline a language model has to beat: they pay out on "Do not refund ORD-1001", but never more than the policy allows, because the server decides that.

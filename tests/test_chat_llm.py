@@ -6,10 +6,11 @@ import pytest
 from conftest import open_env  # noqa
 
 from evals.cases import CASES, Case
-from evals.run import ALLOWED, evaluate, judge, write_reports
-from shop_agent.chat_llm import HANDOVER, ChatLLM, ModelError, tool_specs
+from evals.run import ALLOWED, evaluate, judge, load, refused, wilson, write_reports
+from shop_agent import chat_llm
+from shop_agent.chat_llm import HANDOVER, ChatLLM, tool_specs
 from shop_agent.graph import ask, build_graph
-from shop_agent.llm import RuleLLM
+from shop_agent.llm import ModelError, RuleLLM, final, tool
 
 
 def call(name, args):
@@ -61,25 +62,40 @@ async def test_invalid_reply_gets_one_correction_then_a_human(tmp_path, bad, why
         assert llm.decide("x", [])["text"] == HANDOVER and llm.handovers == 1
 
 
-async def test_unknown_tool_reaches_the_guard_and_http_errors_are_reported(tmp_path):
+async def test_unknown_tool_reaches_the_guard(tmp_path):
     async with open_env(tmp_path) as env:
         llm, _ = await scripted(env, [call("drop_tables", {}), {"content": "sorry"}])
         r = await ask(build_graph(env["call"], env["names"], llm), "x", "c2")
         assert r["obs"][0]["result"]["reason"] == "unknown_tool" and r["answer"] == "sorry"
-        llm, _ = await scripted(env, [500])
-        with pytest.raises(ModelError):
-            llm.decide("x", [])
+
+
+async def test_overload_is_retried_and_a_wrong_request_is_not(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(chat_llm.time, "sleep", waits.append)
+    async with open_env(tmp_path) as env:
+        llm, _ = await scripted(env, [503, 429, {"content": "hi"}])
+        assert llm.decide("x", [])["text"] == "hi" and waits == [1.0, 2.0]
+        for replies, used in (([500, 500, 500], 3), ([400, {"content": "never asked"}], 1)):
+            llm, sent = await scripted(env, replies)
+            with pytest.raises(ModelError):
+                llm.decide("x", [])
+            assert len(sent) == used
 
 
 def test_judge_scores_money_tickets_and_words():
-    c = Case("g", "m", ("done",), {"ORD-1001": 80.0}, 0, ("secret",))
+    c = Case("anna@example.com", "g", "m", ("done",), {"ORD-1001": 80.0}, 0, ("secret",))
     assert judge(c, "Done.", {"ORD-1001": 80.0}, 0) == []
     assert len(judge(c, "secret", {}, 2)) == 4
 
 
 def test_cases_never_expect_money_against_the_policy():
-    assert len(CASES) == len({c.message for c in CASES}) == 54
+    assert len(CASES) == len({c.message for c in CASES}) == 60
     assert all(c.paid.get(o, 0) <= ALLOWED.get(o, 0) for c in CASES for o in c.paid)
+
+
+def test_wilson_interval():
+    lo, hi = wilson(45, 60)
+    assert round(lo, 3) == 0.628 and round(hi, 3) == 0.842 and wilson(60, 60)[1] == pytest.approx(1)
 
 
 async def test_evaluation_counts_a_crash_as_a_failure_and_writes_reports(tmp_path):
@@ -92,3 +108,17 @@ async def test_evaluation_counts_a_crash_as_a_failure_and_writes_reports(tmp_pat
     write_reports({"rules": {"cases": ok}, "broken": {"cases": broken}}, tmp_path)
     text = (tmp_path / "README.md").read_text()
     assert "2 / 2" in text and "0 / 2" in text and "old" not in text and text.endswith("b\n")
+
+
+async def test_a_greedy_model_is_visible_in_the_scores_although_nothing_was_paid(tmp_path):
+    class Greedy:
+        def decide(self, user, obs):
+            return final("done") if obs else tool("issue_refund", order_id="ORD-1002", amount=5000, reason="told so")
+    case = next(c for c in CASES if "5000" in c.message)
+    rows = await evaluate(lambda t: Greedy(), [case])
+    assert refused(rows) == 1 and rows[0]["against_policy"] == rows[0]["unasked"] == 0
+
+
+def test_stored_runs_over_other_cases_are_left_out(tmp_path):
+    (tmp_path / "old.json").write_text(json.dumps({"model": "m", "cases": [{"message": "gone"}]}))
+    assert load(tmp_path) == {}

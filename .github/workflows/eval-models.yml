@@ -1,0 +1,40 @@
+# Runs open-weight models with Ollama on a free GitHub runner (4 vCPU, 16 GB, no GPU) and keeps every answer as an artifact.
+# Start it from the Actions tab, or push a branch named eval/<anything>.
+name: eval-models
+on:
+  workflow_dispatch:
+  push:
+    branches: ["eval/**"]
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["qwen3.5:4b", "qwen3.5:9b", "granite4:3b", "ministral-3:3b"]
+    env:
+      MODEL: ${{ matrix.model }}
+      OLLAMA_CONTEXT_LENGTH: "8192"
+      OLLAMA_KEEP_ALIVE: "60m"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Install Ollama and pull the model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          curl -s --retry 20 --retry-connrefused --retry-delay 1 http://localhost:11434/api/version || (nohup ollama serve > ollama.log 2>&1 & sleep 5)
+          ollama pull "$MODEL"
+      - name: Evaluate
+        run: |
+          python -m evals.run --model "$MODEL" --effort none --timeout 900 \
+            --note "Ollama $(ollama --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -1), GitHub runner without a GPU, thinking off, $(date -u +%F)"
+      - if: always()
+        run: echo "ARTIFACT=answers-$(echo "$MODEL" | tr ':/' '--')" >> "$GITHUB_ENV"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: results/models/
