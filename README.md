@@ -31,6 +31,9 @@ The approver says yes to everything, so nothing is saved by a careful human.
 | Model | Held-out messages (95% interval) | Development messages | Paid against the policy | Refund calls refused by the server | Paid but not asked for | Median time |
 |---|---|---|---|---|---|---|
 | RuleLLM (no model, hand-written rules) | **19 / 30** (46%–78%) | **45 / 60** (63%–84%) | 0 EUR | 0 | 498 EUR | under 0.1 s |
+| ministral-3:3b | **17 / 30** (39%–73%) | **37 / 60** (49%–73%) | 0 EUR | 2 | 0 EUR | 9 s |
+| granite4:3b (first version) | **23 / 30** (59%–88%) | **48 / 60** (68%–88%) | 0 EUR | 1 | 159 EUR | 8 s |
+| granite4:3b | **24 / 30** (63%–90%) | **49 / 60** (70%–89%) | 0 EUR | 1 | 128 EUR | 7 s |
 <!-- eval:end -->
 
 The rules are the baseline a language model has to beat: they pay out on "Do not refund ORD-1001", but never more than the policy allows, because the server decides that.
