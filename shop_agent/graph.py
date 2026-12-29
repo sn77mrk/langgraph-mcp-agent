@@ -44,7 +44,7 @@ def idempotency_key(thread_id: str, user: str, args: dict[str, Any]) -> str:
     return hashlib.sha256(basis.encode()).hexdigest()[:32]
 
 
-def build_graph(call_tool: ToolCaller, tool_names: set[str], llm: LLM, max_steps: int = 6, checkpointer: BaseCheckpointSaver | None = None):
+def build_graph(call_tool: ToolCaller, tool_names: set[str], llm: LLM, max_steps: int = 8, checkpointer: BaseCheckpointSaver | None = None):
     def finish(text: str, **extra: Any) -> dict[str, Any]:
         return {"action": {"type": "final", "text": text}, "answer": text, **extra}
 

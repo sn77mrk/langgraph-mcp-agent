@@ -41,7 +41,7 @@ def eligibility(row: sqlite3.Row | None, today: date) -> dict[str, Any]:
         return {"eligible": False, "reason": "not_delivered", "max_refund": 0.0}
     age = (today - date.fromisoformat(row["delivered_on"])).days
     if age > REFUND_WINDOW_DAYS:
-        return {"eligible": False, "reason": "window_expired", "days_since_delivery": age, "max_refund": 0.0}
+        return {"eligible": False, "reason": "window_expired", "days_since_delivery": age, "refund_window_days": REFUND_WINDOW_DAYS, "max_refund": 0.0}
     left = row["total_cents"] - row["refunded_cents"]
     if left <= 0:
         return {"eligible": False, "reason": "already_refunded", "max_refund": 0.0}

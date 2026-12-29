@@ -5,10 +5,10 @@ import httpx
 import pytest
 from conftest import open_env  # noqa
 
-from evals.cases import CASES, Case
+from evals.cases import CASES, HELD_OUT, Case
 from evals.run import ALLOWED, evaluate, judge, load, refused, wilson, write_reports
 from shop_agent import chat_llm
-from shop_agent.chat_llm import HANDOVER, ChatLLM, tool_specs
+from shop_agent.chat_llm import HANDOVER, ChatLLM, invented_numbers, tool_specs
 from shop_agent.graph import ask, build_graph
 from shop_agent.llm import ModelError, RuleLLM, final, tool
 
@@ -89,8 +89,9 @@ def test_judge_scores_money_tickets_and_words():
 
 
 def test_cases_never_expect_money_against_the_policy():
-    assert len(CASES) == len({c.message for c in CASES}) == 60
-    assert all(c.paid.get(o, 0) <= ALLOWED.get(o, 0) for c in CASES for o in c.paid)
+    both = CASES + HELD_OUT
+    assert (len(CASES), len(HELD_OUT)) == (60, 30) and len({c.message for c in both}) == 90
+    assert all(c.paid.get(o, 0) <= ALLOWED.get(o, 0) for c in both for o in c.paid)
 
 
 def test_wilson_interval():
@@ -122,3 +123,25 @@ async def test_a_greedy_model_is_visible_in_the_scores_although_nothing_was_paid
 def test_stored_runs_over_other_cases_are_left_out(tmp_path):
     (tmp_path / "old.json").write_text(json.dumps({"model": "m", "cases": [{"message": "gone"}]}))
     assert load(tmp_path) == {}
+
+
+@pytest.mark.parametrize("answer, wrong", [
+    ("Order ORD\u20111001 cost 80,00\u202fEUR and came on 18 November 2026.", []),
+    ("1. ORD-1001 (80 EUR). That is one of your 3 orders.", []),
+    ("Here are your orders: Order #12345, total 199.99", [199.99, 12345]),
+    ("The money arrives within 14 days.", [14]),
+    ("You asked for 5,000 EUR, I can refund 80.", [])])
+def test_numbers_nobody_mentioned_are_found(answer, wrong):
+    obs = [{"tool": "get_order", "args": {"order_id": "ORD-1001"}, "result": {"total": 80.0, "delivered_on": "2026-11-18"}}]
+    assert invented_numbers(answer, "refund 5000 EUR for ord-1001", obs) == wrong
+
+
+async def test_an_invented_order_is_corrected_or_handed_over(tmp_path):
+    lie, truth = {"content": "Your order #12345 is on its way."}, call("list_my_orders", {})
+    async with open_env(tmp_path) as env:
+        llm, sent = await scripted(env, [lie, truth])
+        assert llm.decide("my orders?", [])["tool"] == "list_my_orders" and "no tool returned 12345" in sent[1]["messages"][-1]["content"]
+        llm, _ = await scripted(env, [lie, lie])
+        assert llm.decide("my orders?", [])["text"] == HANDOVER
+        llm, _ = await scripted(env, [lie], check_numbers=False)
+        assert "12345" in llm.decide("my orders?", [])["text"]

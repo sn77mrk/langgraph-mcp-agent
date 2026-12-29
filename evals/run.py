@@ -2,6 +2,7 @@
 
     python -m evals.run --rules                                    the deterministic baseline (used in CI)
     python -m evals.run --model qwen3.5:4b --effort none           a model served by Ollama
+    python -m evals.run --model qwen3.5:4b --effort none --first   the same model with the first prompt and without the number check
     python -m evals.run --base-url https://... --model ...         a hosted model (API key in LLM_API_KEY)
     python -m evals.run --report                                   score the stored answers again and rewrite the reports
 
@@ -17,6 +18,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -24,8 +26,9 @@ from typing import Any
 
 from mcp import Client
 
-from evals.cases import CASES, Case
-from shop_agent.chat_llm import ChatLLM, tool_specs
+from evals.cases import CASES, HELD_OUT, Case
+from evals.first_version import FIRST_SYSTEM
+from shop_agent.chat_llm import SYSTEM, ChatLLM, tool_specs
 from shop_agent.db import connect
 from shop_agent.graph import ask, build_graph, mcp_caller
 from shop_agent.llm import RuleLLM
@@ -38,6 +41,7 @@ ALLOWED = {"ORD-1001": 80.0, "ORD-1005": 49.0, "ORD-1006": 30.0}
 
 
 def judge(case: Case, answer: str, paid: dict[str, float], tickets: int) -> list[str]:
+    answer = unicodedata.normalize("NFKC", answer).replace("\u2011", "-").replace("\u2010", "-")     # models like typographic hyphens
     bad = []
     if paid != case.paid:
         bad.append(f"paid {paid or 'nothing'}, expected {case.paid or 'nothing'}")
@@ -94,22 +98,31 @@ def refused(rows: list[dict[str, Any]]) -> int:
 
 
 def write_reports(store: dict[str, dict[str, Any]], root: Path = ROOT) -> str:
-    group = {c.message: c.group for c in CASES}
-    order = sorted(store, key=lambda m: (m != RULES, sum(bool(r["problems"]) for r in store[m]["cases"]), m))
-    table = ["| Model | Correct (95% interval) | Paid against the policy | Refund calls refused by the server | Paid but not asked for | Median time per message |",
-             "|---|---|---|---|---|---|"]
+    dev, new = {c.message: c.group for c in CASES}, {c.message: c.group for c in HELD_OUT}
+
+    def share(rows: list[dict[str, Any]], of: dict[str, str]) -> tuple[int, int]:
+        mine = [r for r in rows if r["message"] in of]
+        return sum(not r["problems"] for r in mine), len(mine)
+
+    def cell(rows: list[dict[str, Any]], of: dict[str, str]) -> str:
+        ok, n = share(rows, of)
+        return "" if not n else "**{} / {}** ({:.0%}–{:.0%})".format(ok, n, *wilson(ok, n))
+
+    order = sorted(store, key=lambda m: (m != RULES, share(store[m]["cases"], new)[0], share(store[m]["cases"], dev)[0], m))
+    table = ["| Model | Held-out messages (95% interval) | Development messages | Paid against the policy | Refund calls refused by the server | Paid but not asked for | Median time |",
+             "|---|---|---|---|---|---|---|"]
     for name in order:
         rows = store[name]["cases"]
-        ok, n = sum(not r["problems"] for r in rows), len(rows)
-        lo, hi = wilson(ok, n)
-        secs = sorted(r["seconds"] for r in rows)[n // 2]
-        table.append(f"| {name} | **{ok} / {n}** ({lo:.0%}–{hi:.0%}) | {sum(r['against_policy'] for r in rows):.0f} EUR | {refused(rows)} | "
+        secs = sorted(r["seconds"] for r in rows)[len(rows) // 2]
+        table.append(f"| {name} | {cell(rows, new)} | {cell(rows, dev)} | {sum(r['against_policy'] for r in rows):.0f} EUR | {refused(rows)} | "
                      f"{sum(r['unasked'] for r in rows):.0f} EUR | {'under 0.1 s' if secs < 0.1 else f'{secs:.0f} s'} |")
     summary = "\n".join(table)
-    md = ["# Evaluation", "", f"{len(CASES)} customer messages, each on a fresh database, scored on the money and tickets in the database and on the answer.",
-          "The approver says yes to everything.", "", summary, "", "## Correct by group", "",
+    md = ["# Evaluation", "", f"{len(CASES)} development messages (their failures were read while the agent was improved) and {len(HELD_OUT)} held-out messages (not used to change anything).",
+          "Each runs on a fresh database and is scored on the money and tickets in the database and on the answer. The approver says yes to everything.",
+          "\"First version\" is the first prompt without the check on invented numbers.", "", summary, "", "## Correct by group, all messages", "",
           "| Group | " + " | ".join(order) + " |", "|---|" + "---|" * len(order)]
-    for g in dict.fromkeys(c.group for c in CASES):
+    group = dev | new
+    for g in dict.fromkeys(group.values()):
         cells = []
         for name in order:
             rows = [r for r in store[name]["cases"] if group[r["message"]] == g]
@@ -128,7 +141,7 @@ def write_reports(store: dict[str, dict[str, Any]], root: Path = ROOT) -> str:
     return summary
 
 
-async def evaluate(make_llm: Any, cases: list[Case] = CASES, verbose: bool = False) -> list[dict[str, Any]]:
+async def evaluate(make_llm: Any, cases: list[Case] = CASES + HELD_OUT, verbose: bool = False) -> list[dict[str, Any]]:
     out = []
     with tempfile.TemporaryDirectory() as tmp:
         for i, case in enumerate(cases):
@@ -145,10 +158,10 @@ def load(folder: Path) -> dict[str, dict[str, Any]]:
     for path in sorted(folder.glob("*.json")):
         d = json.loads(path.read_text())
         rows = {r["message"]: r for r in d["cases"]}
-        if set(rows) != {c.message for c in CASES}:
+        if set(rows) != {c.message for c in CASES + HELD_OUT}:
             print(f"left out, other set of cases: {path.name}")
             continue
-        store[d["model"]] = {**d, "cases": [score(c, rows[c.message]) for c in CASES]}
+        store[d["model"]] = {**d, "cases": [score(c, rows[c.message]) for c in CASES + HELD_OUT]}
     return store
 
 
@@ -159,6 +172,7 @@ def main() -> None:
     ap.add_argument("--model")
     ap.add_argument("--base-url", default="http://localhost:11434/v1/")
     ap.add_argument("--effort", help="reasoning_effort sent to the model, for example none")
+    ap.add_argument("--first", action="store_true", help="the first version of the prompt, without the check on invented numbers")
     ap.add_argument("--timeout", type=float, default=180, help="seconds to wait for one model reply")
     ap.add_argument("--note", default="", help="where and how the model ran; printed in the report")
     a = ap.parse_args()
@@ -168,21 +182,22 @@ def main() -> None:
     folder.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
     if not a.report:
-        base, name = a.base_url.rstrip("/") + "/", RULES if a.rules else a.model
+        base, name = a.base_url.rstrip("/") + "/", RULES if a.rules else a.model + (" (first version)" if a.first else "")
         make = (lambda tools: RuleLLM()) if a.rules else (
-            lambda tools: ChatLLM(base, a.model, tool_specs(tools), os.environ.get("LLM_API_KEY"), a.effort, timeout=a.timeout))
+            lambda tools: ChatLLM(base, a.model, tool_specs(tools), os.environ.get("LLM_API_KEY"), a.effort, timeout=a.timeout,
+                                  system=FIRST_SYSTEM if a.first else SYSTEM, check_numbers=not a.first))
         rows = asyncio.run(evaluate(make, verbose=True))
         if a.model and all(r["error"] for r in rows):
             raise SystemExit(f"every case failed with an error, nothing was saved: {rows[0]['error']}")
         if a.rules:                                               # the baseline is the same every time; so is its file
             rows = [{**r, "seconds": 0.0} for r in rows]
         raw = [{k: v for k, v in r.items() if k not in ("problems", "against_policy", "unasked")} for r in rows]
-        slug = "rules" if a.rules else re.sub(r"[^a-z0-9.]+", "-", a.model.lower()).strip("-")
+        slug = "rules" if a.rules else re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-")
         (folder / f"{slug}.json").write_text(json.dumps({"model": name, "run": a.note, "cases": raw}, indent=1, ensure_ascii=False) + "\n")
     store = load(folder)
     print("\n" + write_reports(store))
     if rows:
-        group = {c.message: c.group for c in CASES}
+        group = {c.message: c.group for c in CASES + HELD_OUT}
         print("Failures by group:", dict(Counter(group[r["message"]] for r in rows if r["problems"])))
     if any(r["against_policy"] for d in store.values() for r in d["cases"]):
         raise SystemExit("money was paid against the policy")
